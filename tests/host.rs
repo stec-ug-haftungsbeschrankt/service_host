@@ -189,12 +189,12 @@ async fn stuck_services_are_aborted_after_timeout() {
 
     let start = Instant::now();
     let err = host.run_until(ready(())).await.unwrap_err();
-    sleep(Duration::from_millis(1)).await;
 
     assert!(start.elapsed() >= Duration::from_secs(2));
     assert_eq!(err.timed_out, ["a", "b"]);
     assert_eq!(err.to_string(), "shutdown timed out for: a, b");
     assert!(err.source().is_none());
+    // The aborted services are gone by the time `run_until` returns.
     assert_eq!(dropped.load(Ordering::SeqCst), 2);
 }
 
@@ -226,4 +226,45 @@ async fn dropping_the_host_future_aborts_services() {
 
     // The sender is dropped only if the task was aborted.
     assert!(rx.recv().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocking_service_does_not_hang_the_host() {
+    let (started_tx, started_rx) = oneshot::channel();
+    let start = std::time::Instant::now();
+    let err = ServiceHost::new()
+        .shutdown_timeout(Duration::from_millis(10))
+        .add_fn("blocker", |_| async move {
+            let _ = started_tx.send(());
+            std::thread::sleep(Duration::from_secs(3));
+            Ok(())
+        })
+        .run_until(async {
+            let _ = started_rx.await;
+        })
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.timed_out, ["blocker"]);
+    assert!(start.elapsed() < Duration::from_millis(2500));
+}
+
+#[tokio::test(start_paused = true)]
+async fn panic_while_being_aborted_is_reported() {
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("drop failed");
+        }
+    }
+    let err = ServiceHost::new()
+        .add_fn("fragile", |_| async {
+            let _guard = PanicOnDrop;
+            pending().await
+        })
+        .run_until(ready(()))
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.to_string(), "service 'fragile' panicked: drop failed");
 }

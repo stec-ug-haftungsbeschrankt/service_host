@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use log::{error, info};
 use tokio::task::{Id, JoinError, JoinSet};
-use tokio::time::{Instant, sleep_until};
+use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::{BoxError, FailureKind, HostError, Service, ServiceFailure};
@@ -14,6 +14,11 @@ use crate::{BoxError, FailureKind, HostError, Service, ServiceFailure};
 /// Time services get to stop after shutdown has been requested.
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Time aborted services get to actually end. Only a service that blocks its
+/// thread takes this long.
+const ABORT_GRACE: Duration = Duration::from_secs(1);
+
+type ServiceResult = Result<(Id, Result<(), BoxError>), JoinError>;
 type ServiceFuture = Pin<Box<dyn Future<Output = Result<(), BoxError>> + Send>>;
 type Starter = Box<dyn FnOnce(CancellationToken) -> ServiceFuture + Send>;
 
@@ -101,9 +106,10 @@ impl ServiceHost {
     ///
     /// Shutdown is requested when `stop` completes, the
     /// [`shutdown_token`](Self::shutdown_token) is cancelled, or a service
-    /// fails. Services still running after the shutdown timeout are aborted.
-    /// Aborting only takes effect at the next `.await`, so a service that
-    /// blocks its thread cannot be stopped.
+    /// fails. Services still running after the shutdown timeout are aborted,
+    /// and this method waits for them to end. Aborting only takes effect at the
+    /// next `.await`, so a service that blocks its thread cannot be stopped:
+    /// after one more second it is left behind and reported as timed out.
     ///
     /// Dropping the returned future aborts all services.
     ///
@@ -144,26 +150,15 @@ impl ServiceHost {
                     deadline = Some(Instant::now() + shutdown_timeout);
                 }
                 () = wait_until(deadline) => {
-                    tasks.abort_all();
-                    timed_out = names.drain().map(|(_, name)| name).collect();
-                    timed_out.sort();
-                    error!("Shutdown timed out for: {}", timed_out.join(", "));
+                    timed_out = abort_remaining(&mut tasks, &mut names, &mut failures).await;
+                    if !timed_out.is_empty() {
+                        error!("Shutdown timed out for: {}", timed_out.join(", "));
+                    }
                     break;
                 }
                 Some(joined) = tasks.join_next_with_id() => {
-                    let (id, result) = match joined {
-                        Ok((id, result)) => (id, result.map_err(FailureKind::Error)),
-                        Err(e) => (e.id(), Err(panic_kind(e))),
-                    };
-                    let service = names.remove(&id).expect("every task has a name");
-                    match result {
-                        Ok(()) => info!("Service '{service}' stopped"),
-                        Err(kind) => {
-                            let failure = ServiceFailure { service, kind };
-                            error!("{failure}");
-                            failures.push(failure);
-                            shutdown.cancel();
-                        }
+                    if record(joined, &mut names, &mut failures) {
+                        shutdown.cancel();
                     }
                 }
             }
@@ -187,8 +182,57 @@ async fn wait_until(deadline: Option<Instant>) {
     }
 }
 
-/// Tasks are only aborted after the join loop has ended, so a `JoinError`
-/// seen inside the loop is always a panic.
+/// Handles the end of one service. Returns `true` if it failed.
+///
+/// A cancelled task was aborted by the host: it is not a failure, and its name
+/// stays in `names`.
+fn record(
+    joined: ServiceResult,
+    names: &mut HashMap<Id, String>,
+    failures: &mut Vec<ServiceFailure>,
+) -> bool {
+    let (id, result) = match joined {
+        Ok((id, result)) => (id, result.map_err(FailureKind::Error)),
+        Err(e) if e.is_cancelled() => return false,
+        Err(e) => (e.id(), Err(panic_kind(e))),
+    };
+    let service = names.remove(&id).expect("every task has a name");
+    match result {
+        Ok(()) => {
+            info!("Service '{service}' stopped");
+            false
+        }
+        Err(kind) => {
+            let failure = ServiceFailure { service, kind };
+            error!("{failure}");
+            failures.push(failure);
+            true
+        }
+    }
+}
+
+/// Aborts all tasks and waits for them to end. Services that had already
+/// finished keep their result. Returns the sorted names of those that had to be
+/// aborted or did not end within [`ABORT_GRACE`].
+async fn abort_remaining(
+    tasks: &mut JoinSet<Result<(), BoxError>>,
+    names: &mut HashMap<Id, String>,
+    failures: &mut Vec<ServiceFailure>,
+) -> Vec<String> {
+    tasks.abort_all();
+    let drain = async {
+        while let Some(joined) = tasks.join_next_with_id().await {
+            record(joined, names, failures);
+        }
+    };
+    if timeout(ABORT_GRACE, drain).await.is_err() {
+        error!("Some services could not be aborted");
+    }
+    let mut remaining: Vec<String> = names.drain().map(|(_, name)| name).collect();
+    remaining.sort();
+    remaining
+}
+
 fn panic_kind(error: JoinError) -> FailureKind {
     FailureKind::Panic(panic_message(error.into_panic()))
 }
@@ -236,5 +280,29 @@ mod tests {
         assert_eq!(panic_message(Box::new(String::from("owned"))), "owned");
         assert_eq!(panic_message(Box::new("static")), "static");
         assert_eq!(panic_message(Box::new(42_u8)), "unknown panic");
+    }
+
+    /// The situation in which services finish just as the timeout expires:
+    /// they are done, but the host has not collected their results yet.
+    #[tokio::test]
+    async fn results_of_finished_services_survive_the_abort() {
+        let mut tasks = JoinSet::new();
+        let mut names = HashMap::new();
+        let failed = tasks.spawn(async { Err("late".into()) });
+        let succeeded = tasks.spawn(async { Ok(()) });
+        let stuck = tasks.spawn(pending());
+        names.insert(failed.id(), "failed".to_owned());
+        names.insert(succeeded.id(), "succeeded".to_owned());
+        names.insert(stuck.id(), "stuck".to_owned());
+        while !(failed.is_finished() && succeeded.is_finished()) {
+            tokio::task::yield_now().await;
+        }
+
+        let mut failures = Vec::new();
+        let timed_out = abort_remaining(&mut tasks, &mut names, &mut failures).await;
+
+        assert_eq!(timed_out, ["stuck"]);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].to_string(), "service 'failed' failed: late");
     }
 }

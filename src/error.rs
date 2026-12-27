@@ -35,7 +35,7 @@ impl fmt::Display for ServiceFailure {
 pub struct HostError {
     /// Services that returned an error or panicked, in the order they stopped.
     pub failures: Vec<ServiceFailure>,
-    /// Services still running when the shutdown timeout expired, sorted by name.
+    /// Services that had to be aborted after the shutdown timeout, sorted by name.
     pub timed_out: Vec<String>,
 }
 

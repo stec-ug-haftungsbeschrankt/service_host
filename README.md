@@ -63,7 +63,7 @@ A complete program with logging is in `examples/basic.rs`.
 | Service returns `Err` or panics | All others are asked to stop; `run` returns `HostError` |
 | Ctrl+C, SIGTERM (`run` only) | All services are asked to stop |
 | `shutdown_token().cancel()` | All services are asked to stop |
-| Shutdown timeout expires (default 30 s) | Remaining services are aborted and listed in `HostError::timed_out` |
+| Shutdown timeout expires (default 30 s) | Remaining services are aborted and listed in `HostError::timed_out`; `run` waits up to 1 s for them to end |
 | All services have ended | `run` returns |
 
 Use `run_until(future)` instead of `run()` to control shutdown yourself
@@ -73,7 +73,7 @@ without installing signal handlers.
 
 - Never block the thread. Use `tokio::time::sleep`, not `std::thread::sleep`;
   move blocking work to `tokio::task::spawn_blocking`. A blocking service
-  cannot be aborted, and work started with `spawn_blocking` keeps running
+  cannot be aborted and is left running, and work started with `spawn_blocking` keeps running
   after an abort.
 - Watch the `CancellationToken` in every long-running loop.
 - Tasks you spawn yourself are not tracked by the host.
